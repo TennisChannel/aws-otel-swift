@@ -235,9 +235,13 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
         continue
       }
 
-      // TC PATCH: see isUnperceivedUnexplainedTermination.
+      // TC PATCH: see isUnperceivedUnexplainedTermination, isLowBatteryTermination and isPreMainHangReport.
       if isUnperceivedUnexplainedTermination(crashReport.value) {
         AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped unexplained background termination \(reportID)")
+      } else if isLowBatteryTermination(crashReport.value) {
+        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped low battery termination \(reportID)")
+      } else if isPreMainHangReport(crashReport.value) {
+        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped pre-main hang report \(reportID)")
       } else {
         // Report crash as log event
         reportCrash(crashReport: crashReport)
@@ -272,6 +276,37 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
     let preForeground = ["startup", "launching"].contains(appStats["app_transition_state"] as? String)
     let taskRole = appStats["task_role"] as? String
     return preForeground && taskRole != nil && taskRole != "FOREGROUND_APPLICATION"
+  }
+
+  /// TC PATCH. The Termination monitor also injects a threadless SIGKILL report when the previous run's
+  /// last sample had the battery at or below 1% and unplugged: the device shut down, the app did not crash.
+  static func isLowBatteryTermination(_ rawCrash: [String: Any]) -> Bool {
+    let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any]
+    return error?["termination_reason"] as? String == "low_battery"
+  }
+
+  /// TC PATCH. A Watchdog report whose main thread never reached UIKit was written before `main` called
+  /// `UIApplicationMain`, while this agent's `+load` install or another static initializer ran. iOS prewarms
+  /// apps that far and then suspends or discards the process; the watchdog counts that time as a main-thread
+  /// hang, so these reports come from processes the user never saw. A real launch that hangs before `main`
+  /// and is killed still reaches App Store Connect as Apple's own `0x8badf00d` report.
+  ///
+  /// A report can list index 0 twice (a zeroed triggering thread), so every thread with index 0 is checked:
+  /// none may have a UIKitCore frame, and one must have a dyld frame to prove a real main-thread stack.
+  static func isPreMainHangReport(_ rawCrash: [String: Any]) -> Bool {
+    guard (rawCrash["report"] as? [String: Any])?["monitor_id"] as? String == "Watchdog",
+          let threads = (rawCrash["crash"] as? [String: Any])?["threads"] as? [[String: Any]] else {
+      return false
+    }
+    let mainStacks = threads
+      .filter { ($0["index"] as? NSNumber)?.intValue == 0 }
+      .map { thread -> [String] in
+        let frames = (thread["backtrace"] as? [String: Any])?["contents"] as? [[String: Any]] ?? []
+        return frames.compactMap { $0["object_name"] as? String }
+      }
+    let reachedUIKit = mainStacks.contains { $0.contains("UIKitCore") }
+    let hasMainStack = mainStacks.contains { $0.contains("dyld") }
+    return hasMainStack && !reachedUIKit
   }
 
   /// Report a KSCrash report in Apple format

@@ -80,6 +80,26 @@ that hang and no other hang report can be in flight, so a Watchdog report from
 the current run without a stitched `crash.error.hang` section is the orphan. A
 hang the process dies in never gets an Ended and keeps its report.
 
+## Patch: low battery and pre-main reports
+
+`AwsKSCrashInstrumentation.processStoredCrashes` also drops two report shapes
+that are not app crashes, marked `TC PATCH`:
+
+- `crash.error.termination_reason` is `"low_battery"`. The Termination monitor
+  injects one when the previous run's last sample had the battery at or below 1%
+  and unplugged: the device shut down. Tennis Channel prod saw one on 2026-12-01,
+  battery at 1% on every record up to the report, 95% at the next launch.
+- A Watchdog report whose main thread (every thread with index 0) has a dyld
+  frame and no UIKitCore frame, so it was written before `main` called
+  `UIApplicationMain`. iOS prewarms an app that far, then suspends or discards
+  the process; the watchdog counts that time as a hang and the report arrives as
+  `EXC_CRASH (9) detected at unknown location` from a process the user never saw.
+  Prod saw three in 30 days (2026-11-15, -11-26, -12-01), two of them from
+  processes that never logged anything. Other monitors' pre-main reports (a
+  signal or exception in `+load`) are real and still reported, and a tapped
+  launch that hangs before `main` and is killed still reaches App Store Connect
+  as Apple's own `0x8badf00d` report.
+
 ## Upgrading
 
 ```
@@ -98,5 +118,7 @@ Drop a patch once upstream covers it: the KSCrash one when aws-otel-swift
 filters these reports or exposes KSCrash's monitor configuration, the URLSession
 one when it exposes `delegateClassesToInstrument` or stops scanning at `+load`,
 the hang one when upstream stops counting time the app is not in the foreground,
-the orphaned hang report one when KSCrash deletes the report it discards.
+the orphaned hang report one when KSCrash deletes the report it discards, the
+low battery and pre-main one when aws-otel-swift filters those reports or
+exposes KSCrash's monitor configuration.
 Switch `apps/tc-mobile` back to upstream when none are left.

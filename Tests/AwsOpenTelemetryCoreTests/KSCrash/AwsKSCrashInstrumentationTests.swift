@@ -105,10 +105,72 @@ final class AwsKSCrashInstrumentationTests: XCTestCase {
   }
 
   func testKeepsResourceTerminations() {
-    for reason in ["memory_limit", "memory_pressure", "thermal", "cpu", "low_battery"] {
+    for reason in ["memory_limit", "memory_pressure", "thermal", "cpu"] {
       XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
         terminationReport(reason: reason, userPerceptible: false)), reason)
+      XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(
+        terminationReport(reason: reason, userPerceptible: false)), reason)
     }
+  }
+
+  func testSkipsLowBatteryTerminationWhetherOrNotPerceptible() {
+    for perceptible in [true, false] {
+      XCTAssertTrue(AwsKSCrashInstrumentation.isLowBatteryTermination(
+        terminationReport(reason: "low_battery", userPerceptible: perceptible, state: perceptible ? "active" : "background")))
+    }
+    XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(
+      terminationReport(reason: "unexplained", userPerceptible: true)))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination([:]))
+  }
+
+  // TC PATCH
+  private func thread(_ index: Int, _ images: [String]) -> [String: Any] {
+    ["index": index, "backtrace": ["contents": images.map { ["object_name": $0] }]]
+  }
+
+  private func watchdogReport(monitorId: String = "Watchdog", threads: [[String: Any]]) -> [String: Any] {
+    [
+      "report": ["monitor_id": monitorId, "run_id": "run-0"],
+      "crash": ["error": ["type": "mach", "signal": ["signal": 9]], "threads": threads]
+    ]
+  }
+
+  // Main-thread stacks from Tennis Channel prod reports (build 1704210040), by image.
+  private let prewarmInLoad = ["libsystem_kernel.dylib", "TennisChannelMobile", "TennisChannelMobile", "CoreFoundation",
+                               "TennisChannelMobile", "libobjc.A.dylib", "dyld"]
+  private let prewarmInStaticInit = ["TennisChannelMobile", "TennisChannelMobile", "TennisChannelMobile", "dyld"]
+  private let hangOnLive = ["Foundation", "Foundation", "WebKit", "UIKitCore", "CoreFoundation", "GraphicsServices",
+                            "UIKitCore", "TennisChannelMobile", "dyld"]
+
+  func testSkipsWatchdogReportsFromBeforeMain() {
+    for stack in [prewarmInLoad, prewarmInStaticInit] {
+      XCTAssertTrue(AwsKSCrashInstrumentation.isPreMainHangReport(
+        watchdogReport(threads: [thread(0, stack), thread(1, ["libsystem_pthread.dylib"])])))
+    }
+    // The zeroed triggering thread KSCrash sometimes lists as a second thread 0.
+    XCTAssertTrue(AwsKSCrashInstrumentation.isPreMainHangReport(
+      watchdogReport(threads: [thread(0, prewarmInStaticInit), thread(0, ["libsystem_kernel.dylib"])])))
+  }
+
+  func testKeepsWatchdogReportsAfterMain() {
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [thread(0, hangOnLive)])))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
+      watchdogReport(threads: [thread(0, hangOnLive), thread(0, ["libsystem_kernel.dylib"])])))
+  }
+
+  func testKeepsPreMainCrashesFromOtherMonitors() {
+    for monitorId in ["Signal", "MachException", "NSException", "CPPException", "Termination"] {
+      XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
+        watchdogReport(monitorId: monitorId, threads: [thread(0, prewarmInLoad)])), monitorId)
+    }
+  }
+
+  func testKeepsWatchdogReportsWithoutAMainThreadStack() {
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [])))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [thread(0, [])])))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
+      watchdogReport(threads: [thread(1, prewarmInStaticInit)])))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(["report": ["monitor_id": "Watchdog"]]))
   }
 
   func testKeepsCrashesAndIncompleteReports() {
