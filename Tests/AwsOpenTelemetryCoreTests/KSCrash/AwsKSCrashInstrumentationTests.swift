@@ -72,45 +72,47 @@ final class AwsKSCrashInstrumentationTests: XCTestCase {
     ]
   }
 
-  func testSkipsUnexplainedTerminationOfBackgroundLaunch() {
-    for state in ["startup", "launching"] {
-      for role in ["BACKGROUND_APPLICATION", "UNKNOWN"] {
-        XCTAssertTrue(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-          terminationReport(reason: "unexplained", userPerceptible: true, state: state, taskRole: role)), "\(state) \(role)")
-      }
+  func testSkipsEveryUnexplainedTermination() {
+    let shapes: [(Any, String, String?)] = [
+      (false, "background", "NONUI_APPLICATION"),
+      (NSNumber(value: 0), "background", nil),
+      (true, "active", "FOREGROUND_APPLICATION"), // app-switcher swipe
+      (true, "deactivating", "FOREGROUND_APPLICATION"),
+      (true, "startup", "FOREGROUND_APPLICATION"),
+      (true, "launching", "BACKGROUND_APPLICATION"),
+      (true, "active", nil)
+    ]
+    for (perceptible, state, role) in shapes {
+      XCTAssertTrue(AwsKSCrashInstrumentation.isUnexplainedTermination(
+        terminationReport(reason: "unexplained", userPerceptible: perceptible, state: state, taskRole: role)), "\(state) \(String(describing: role))")
     }
-  }
-
-  func testKeepsUnexplainedTerminationOfForegroundLaunch() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: true, state: "startup", taskRole: "FOREGROUND_APPLICATION")))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: true, state: "startup", taskRole: nil)))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: true, state: "active", taskRole: "BACKGROUND_APPLICATION")))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "memory_limit", userPerceptible: true, state: "startup", taskRole: "BACKGROUND_APPLICATION")))
-  }
-
-  func testSkipsUnexplainedTerminationWhenNotPerceptible() {
-    XCTAssertTrue(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: false)))
-    XCTAssertTrue(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: NSNumber(value: 0))))
-  }
-
-  func testKeepsUnexplainedTerminationWhenPerceptible() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-      terminationReport(reason: "unexplained", userPerceptible: true)))
+    XCTAssertTrue(AwsKSCrashInstrumentation.isUnexplainedTermination(
+      ["crash": ["error": ["type": "termination", "termination_reason": "unexplained"]]]))
   }
 
   func testKeepsResourceTerminations() {
     for reason in ["memory_limit", "memory_pressure", "thermal", "cpu"] {
-      XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
-        terminationReport(reason: reason, userPerceptible: false)), reason)
-      XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(
-        terminationReport(reason: reason, userPerceptible: false)), reason)
+      for perceptible in [true, false] {
+        let report = terminationReport(reason: reason, userPerceptible: perceptible, state: perceptible ? "active" : "background")
+        XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(report), reason)
+        XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(report), reason)
+      }
     }
+  }
+
+  func testUnexplainedNeedsATerminationReport() {
+    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination([:]))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(
+      ["crash": ["error": ["type": "signal", "termination_reason": "unexplained"]]]))
+  }
+
+  func testNamesTheTerminationReasonInTheMessage() {
+    let apple = "Exception Type:  0 (SIGKILL)\nException Codes: 0x00000000 at 0x0000000000000000\n"
+    XCTAssertEqual(AwsKSCrashInstrumentation.crashMessage(
+      rawCrash: terminationReport(reason: "memory_limit", userPerceptible: true), appleFormatReport: apple),
+    "Terminated by iOS (memory_limit)")
+    XCTAssertEqual(AwsKSCrashInstrumentation.crashMessage(rawCrash: [:], appleFormatReport: apple),
+                   "0 (SIGKILL) detected at unknown location")
   }
 
   func testSkipsLowBatteryTerminationWhetherOrNotPerceptible() {
@@ -178,10 +180,10 @@ final class AwsKSCrashInstrumentationTests: XCTestCase {
       "system": ["application_stats": ["user_perceptible": true]],
       "crash": ["error": ["type": "signal", "signal": ["signal": 6, "name": "SIGABRT"]]]
     ]
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(signalCrash))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination(
+    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(signalCrash))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(
       ["crash": ["error": ["termination_reason": "unexplained"]]]))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnperceivedUnexplainedTermination([:]))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination([:]))
   }
 
   // TC PATCH

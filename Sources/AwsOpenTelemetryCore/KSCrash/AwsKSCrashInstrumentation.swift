@@ -235,9 +235,9 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
         continue
       }
 
-      // TC PATCH: see isUnperceivedUnexplainedTermination, isLowBatteryTermination and isPreMainHangReport.
-      if isUnperceivedUnexplainedTermination(crashReport.value) {
-        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped unexplained background termination \(reportID)")
+      // TC PATCH: see isUnexplainedTermination, isLowBatteryTermination and isPreMainHangReport.
+      if isUnexplainedTermination(crashReport.value) {
+        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped unexplained termination \(reportID)")
       } else if isLowBatteryTermination(crashReport.value) {
         AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped low battery termination \(reportID)")
       } else if isPreMainHangReport(crashReport.value) {
@@ -256,33 +256,29 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
 
   /// TC PATCH. KSCrash 2.6's Termination monitor injects a SIGKILL report, with no threads, for any
   /// previous run that did not exit cleanly and was not a crash, hang, OS/app upgrade, reboot or
-  /// resource kill. iOS never tells a suspended app it is being killed, so every app-switcher swipe and
-  /// every reclaim of a suspended app lands here as `termination_reason: "unexplained"`. Drop those
-  /// when the app was not user-perceptible; keep memory/thermal/CPU/battery and foreground terminations.
-  ///
-  /// KSCrash counts `startup`/`launching` as perceptible because a tapped launch is, so a process the
-  /// system launched in the background (task role not FOREGROUND_APPLICATION) and killed before it ever
-  /// reached the foreground is dropped too.
-  static func isUnperceivedUnexplainedTermination(_ rawCrash: [String: Any]) -> Bool {
-    guard let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any],
-          error["termination_reason"] as? String == "unexplained",
-          let appStats = (rawCrash["system"] as? [String: Any])?["application_stats"] as? [String: Any],
-          let userPerceptible = appStats["user_perceptible"] as? Bool else {
-      return false
-    }
-    if !userPerceptible {
-      return true
-    }
-    let preForeground = ["startup", "launching"].contains(appStats["app_transition_state"] as? String)
-    let taskRole = appStats["task_role"] as? String
-    return preForeground && taskRole != nil && taskRole != "FOREGROUND_APPLICATION"
+  /// resource kill. iOS never tells an app it is being killed, so every app-switcher swipe, every reclaim
+  /// of a suspended app and every kill of a prewarmed process lands here as
+  /// `termination_reason: "unexplained"`. A swipe from the switcher kills the app while it is still
+  /// active or deactivating, so the report says user-perceptible; whether the app was visible does not
+  /// separate these from real deaths, and nothing else in the report does either. A crash, signal,
+  /// exception or hang would have written its own report, so drop every unexplained termination and keep
+  /// the memory/thermal/CPU ones. Upstream treats this as intended and expects the reporter to drop them
+  /// (kstenerud/KSCrash#915).
+  static func isUnexplainedTermination(_ rawCrash: [String: Any]) -> Bool {
+    terminationReason(rawCrash) == "unexplained"
+  }
+
+  /// TC PATCH. `termination_reason` of a Termination monitor report, nil for any other report.
+  static func terminationReason(_ rawCrash: [String: Any]) -> String? {
+    let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any]
+    guard error?["type"] as? String == "termination" else { return nil }
+    return error?["termination_reason"] as? String
   }
 
   /// TC PATCH. The Termination monitor also injects a threadless SIGKILL report when the previous run's
   /// last sample had the battery at or below 1% and unplugged: the device shut down, the app did not crash.
   static func isLowBatteryTermination(_ rawCrash: [String: Any]) -> Bool {
-    let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any]
-    return error?["termination_reason"] as? String == "low_battery"
+    terminationReason(rawCrash) == "low_battery"
   }
 
   /// TC PATCH. A Watchdog report whose main thread never reached UIKit was written before `main` called
@@ -341,11 +337,22 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
 
       // Prints the location of the first frame for the thread that crashed. For example,
       // `Crash detected on thread 0 at libswiftCore.dylib 0x000000019ed5c8c4 $ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF + 172`
-      attributes[AwsCrashSemConv.message] = AttributeValue.string(extractCrashMessage(from: appleFormatReport))
+      // TC PATCH: see crashMessage.
+      attributes[AwsCrashSemConv.message] = AttributeValue.string(crashMessage(rawCrash: rawCrash, appleFormatReport: appleFormatReport))
 
       _ = log.setAttributes(attributes)
       log.emit()
     }
+  }
+
+  /// TC PATCH. A Termination monitor report carries a synthetic SIGKILL and no threads, so the Apple
+  /// format gives every one the same `0 (SIGKILL) detected at unknown location`, and its reason never
+  /// reaches the Apple format at all. Name the reason so a memory kill reads as one.
+  static func crashMessage(rawCrash: [String: Any], appleFormatReport: String) -> String {
+    if let reason = terminationReason(rawCrash) {
+      return "Terminated by iOS (\(reason))"
+    }
+    return extractCrashMessage(from: appleFormatReport)
   }
 
   /// Get exception code information for the crash message. This is useful for grouping

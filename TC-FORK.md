@@ -41,6 +41,25 @@ aws-otel-swift 1.1.0 was built against KSCrash 2.4.0, which predates the
 monitor, but allows any 2.x, so apps resolve 2.6 and forward these as
 `device.crash`.
 
+`1.1.0-tc.8` drops every `"unexplained"` report, perceptible or not. A swipe
+from the app switcher kills the app while it is still active or deactivating, so
+its report says `user_perceptible: true`, `app_transition_state: "active"` and
+`task_role: FOREGROUND_APPLICATION`, the same as a death in use. Tennis Channel
+prod saw 18 of those in the 30 days to 2026-12-07, 16 from one device; RUM showed
+`WillResignActive` on Live with no `DidEnterBackground` before 13 of them and a
+relaunch seconds later, and the rest fit a swipe made inside RUM's 5 s export
+batch. A crash, signal, exception or hang writes its own report, so an
+unexplained report is a SIGKILL no handler saw and carries no stack: dropping it
+loses at most a count of uncatchable kills (a jetsam spike between resource
+samples, `EXC_GUARD`), which App Store Connect and MetricKit still report.
+Upstream considers these reports intended and expects consumers to drop them
+(kstenerud/KSCrash#915, closed 2026-09-22).
+
+The termination reports that remain (`memory_limit`, `memory_pressure`, `cpu`,
+`thermal`) are sent with the message `Terminated by iOS (<reason>)`. The Apple
+format has no line for the reason, so every one used to read `0 (SIGKILL)
+detected at unknown location`, like the reports dropped above.
+
 ## Patch: foreground-only hangs
 
 `AwsHangInstrumentation` counts main-thread time toward a hang only while the
@@ -115,7 +134,7 @@ Then point `apps/tc-mobile` at the new tag (project + workspace
 ## Retiring
 
 Drop a patch once upstream covers it: the KSCrash one when aws-otel-swift
-filters these reports or exposes KSCrash's monitor configuration, the URLSession
+filters these reports and names the termination reason, the URLSession
 one when it exposes `delegateClassesToInstrument` or stops scanning at `+load`,
 the hang one when upstream stops counting time the app is not in the foreground,
 the orphaned hang report one when KSCrash deletes the report it discards, the
