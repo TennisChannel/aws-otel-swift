@@ -44,8 +44,13 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
   private static let logger = OpenTelemetry.instance.loggerProvider.get(instrumentationScopeName: AwsInstrumentationScopes.KSCRASH)
   static let reporter = KSCrash.shared
   static var observers: [NSObjectProtocol] = []
-  /// TC PATCH: see `observeHangReports`.
-  static let hangNotifications = HangNotificationPairs()
+  /// TC PATCH: KSCrash's own crash detectors, without the two monitors that infer a crash.
+  ///
+  /// Watchdog writes a fatal hang report once the main thread has been blocked for 250 ms, so a process
+  /// that ends for any reason during a short stall reads as a crash. Termination writes one for a run that
+  /// ended with no exit KSCrash recognizes, which includes every swipe from the app switcher. Neither sees
+  /// what ended the process. App Store Connect and MetricKit report those deaths from iOS's own records.
+  static let monitors: MonitorType = .productionSafeMinimal.subtracting([.watchdog, .termination])
   private static let queue = DispatchQueue(label: AwsInstrumentationScopes.KSCRASH, qos: .utility)
   private static let timestampFormatter: ISO8601DateFormatter = {
     // Example KSCrash timestamp: `2025-10-28T03:30:53.604204Z`
@@ -65,6 +70,7 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
 
     do {
       let config = KSCrashConfiguration()
+      config.monitors = monitors
       config.enableSigTermMonitoring = false
       config.enableSwapCxaThrow = false
 
@@ -86,66 +92,6 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
 
     // setup cache context subscribers
     setupNotificationObservers()
-
-    observeHangReports()
-  }
-
-  /// TC PATCH. KSCrash 2.6's Watchdog monitor writes a fatal hang report (EXC_CRASH / SIGKILL / 0x8badf00d)
-  /// as soon as the main thread has been blocked for 250 ms, and deletes it when the hang ends, so only a
-  /// hang the process dies in reaches the next launch. If the hang ends while the watchdog thread is still
-  /// writing, the main thread clears the hang before the report's path is attached, and the watchdog thread
-  /// then discards the hang without deleting the file. The next launch sends it as a crash of a process
-  /// that kept running.
-  ///
-  /// KSCrash notifies Started (watchdog thread) and Ended (main thread) for every hang that ends, in either
-  /// order. When the second of the two arrives, KSCrash is done with that hang and no other hang report can
-  /// be in flight: the watchdog timer is either invalidated (Ended, inside the main run loop's BeforeWaiting
-  /// observer) or busy delivering this callback (Started). A Watchdog report from this run still on disk at
-  /// that point is the orphan. A fatal hang never gets an Ended, so its report is never touched.
-  static func observeHangReports() {
-    let token = kshang_addHangObserver({ change, startTimestamp, _, _ in
-      AwsKSCrashInstrumentation.hangDidChange(change, startTimestamp: startTimestamp)
-    }, nil)
-    if token == KSHangObserverTokenNotFound {
-      AwsInternalLogger.debug("AwsKSCrashInstrumentation could not observe hangs (watchdog monitor not running)")
-    }
-  }
-
-  static func hangDidChange(_ change: HangChangeType, startTimestamp: UInt64) {
-    guard hangNotifications.isSecond(change, startTimestamp: startTimestamp),
-          let reportStore = reporter.reportStore,
-          let runID = kscrash_getRunID() else {
-      return
-    }
-    // Listing the store is cheap and is usually empty; the IDs are taken now so a later hang's report,
-    // written after this callback returns, is never a candidate.
-    let reportIDs = reportStore.reportIDs.compactMap { ($0 as? NSNumber)?.int64Value }
-    guard !reportIDs.isEmpty else {
-      return
-    }
-    let currentRunID = String(cString: runID)
-    queue.async {
-      for id in reportIDs {
-        guard let crashReport = reportStore.report(for: id),
-              isOrphanedHangReport(crashReport.value, currentRunID: currentRunID) else {
-          continue
-        }
-        reportStore.deleteReport(with: id)
-        AwsInternalLogger.debug("AwsKSCrashInstrumentation deleted orphaned hang report \(id)")
-      }
-    }
-  }
-
-  /// TC PATCH: see `observeHangReports`. A report KSCrash finalized as a recovered hang carries a
-  /// `crash.error.hang` section and is never an orphan.
-  static func isOrphanedHangReport(_ rawCrash: [String: Any], currentRunID: String) -> Bool {
-    guard let report = rawCrash["report"] as? [String: Any],
-          report["monitor_id"] as? String == "Watchdog",
-          report["run_id"] as? String == currentRunID,
-          let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any] else {
-      return false
-    }
-    return error["hang"] == nil
   }
 
   static func setupNotificationObservers() {
@@ -235,13 +181,9 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
         continue
       }
 
-      // TC PATCH: see isUnexplainedTermination, isLowBatteryTermination and isPreMainHangReport.
-      if isUnexplainedTermination(crashReport.value) {
-        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped unexplained termination \(reportID)")
-      } else if isLowBatteryTermination(crashReport.value) {
-        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped low battery termination \(reportID)")
-      } else if isPreMainHangReport(crashReport.value) {
-        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped pre-main hang report \(reportID)")
+      // TC PATCH: see isInferredCrash.
+      if isInferredCrash(crashReport.value) {
+        AwsInternalLogger.debug("AwsKSCrashInstrumentation skipped inferred crash \(reportID)")
       } else {
         // Report crash as log event
         reportCrash(crashReport: crashReport)
@@ -254,55 +196,11 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
     AwsInternalLogger.debug("AwsKSCrashInstrumentation processed \(reportIDs.count) stored crashes")
   }
 
-  /// TC PATCH. KSCrash 2.6's Termination monitor injects a SIGKILL report, with no threads, for any
-  /// previous run that did not exit cleanly and was not a crash, hang, OS/app upgrade, reboot or
-  /// resource kill. iOS never tells an app it is being killed, so every app-switcher swipe, every reclaim
-  /// of a suspended app and every kill of a prewarmed process lands here as
-  /// `termination_reason: "unexplained"`. A swipe from the switcher kills the app while it is still
-  /// active or deactivating, so the report says user-perceptible; whether the app was visible does not
-  /// separate these from real deaths, and nothing else in the report does either. A crash, signal,
-  /// exception or hang would have written its own report, so drop every unexplained termination and keep
-  /// the memory/thermal/CPU ones. Upstream treats this as intended and expects the reporter to drop them
-  /// (kstenerud/KSCrash#915).
-  static func isUnexplainedTermination(_ rawCrash: [String: Any]) -> Bool {
-    terminationReason(rawCrash) == "unexplained"
-  }
-
-  /// TC PATCH. `termination_reason` of a Termination monitor report, nil for any other report.
-  static func terminationReason(_ rawCrash: [String: Any]) -> String? {
-    let error = (rawCrash["crash"] as? [String: Any])?["error"] as? [String: Any]
-    guard error?["type"] as? String == "termination" else { return nil }
-    return error?["termination_reason"] as? String
-  }
-
-  /// TC PATCH. The Termination monitor also injects a threadless SIGKILL report when the previous run's
-  /// last sample had the battery at or below 1% and unplugged: the device shut down, the app did not crash.
-  static func isLowBatteryTermination(_ rawCrash: [String: Any]) -> Bool {
-    terminationReason(rawCrash) == "low_battery"
-  }
-
-  /// TC PATCH. A Watchdog report whose main thread never reached UIKit was written before `main` called
-  /// `UIApplicationMain`, while this agent's `+load` install or another static initializer ran. iOS prewarms
-  /// apps that far and then suspends or discards the process; the watchdog counts that time as a main-thread
-  /// hang, so these reports come from processes the user never saw. A real launch that hangs before `main`
-  /// and is killed still reaches App Store Connect as Apple's own `0x8badf00d` report.
-  ///
-  /// A report can list index 0 twice (a zeroed triggering thread), so every thread with index 0 is checked:
-  /// none may have a UIKitCore frame, and one must have a dyld frame to prove a real main-thread stack.
-  static func isPreMainHangReport(_ rawCrash: [String: Any]) -> Bool {
-    guard (rawCrash["report"] as? [String: Any])?["monitor_id"] as? String == "Watchdog",
-          let threads = (rawCrash["crash"] as? [String: Any])?["threads"] as? [[String: Any]] else {
-      return false
-    }
-    let mainStacks = threads
-      .filter { ($0["index"] as? NSNumber)?.intValue == 0 }
-      .map { thread -> [String] in
-        let frames = (thread["backtrace"] as? [String: Any])?["contents"] as? [[String: Any]] ?? []
-        return frames.compactMap { $0["object_name"] as? String }
-      }
-    let reachedUIKit = mainStacks.contains { $0.contains("UIKitCore") }
-    let hasMainStack = mainStacks.contains { $0.contains("dyld") }
-    return hasMainStack && !reachedUIKit
+  /// TC PATCH. A report from one of the monitors left out of `monitors`. A build that still ran them can
+  /// leave one on disk for the first launch after an app update.
+  static func isInferredCrash(_ rawCrash: [String: Any]) -> Bool {
+    let monitorID = (rawCrash["report"] as? [String: Any])?["monitor_id"] as? String
+    return monitorID == "Watchdog" || monitorID == "Termination"
   }
 
   /// Report a KSCrash report in Apple format
@@ -337,22 +235,11 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
 
       // Prints the location of the first frame for the thread that crashed. For example,
       // `Crash detected on thread 0 at libswiftCore.dylib 0x000000019ed5c8c4 $ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF + 172`
-      // TC PATCH: see crashMessage.
-      attributes[AwsCrashSemConv.message] = AttributeValue.string(crashMessage(rawCrash: rawCrash, appleFormatReport: appleFormatReport))
+      attributes[AwsCrashSemConv.message] = AttributeValue.string(extractCrashMessage(from: appleFormatReport))
 
       _ = log.setAttributes(attributes)
       log.emit()
     }
-  }
-
-  /// TC PATCH. A Termination monitor report carries a synthetic SIGKILL and no threads, so the Apple
-  /// format gives every one the same `0 (SIGKILL) detected at unknown location`, and its reason never
-  /// reaches the Apple format at all. Name the reason so a memory kill reads as one.
-  static func crashMessage(rawCrash: [String: Any], appleFormatReport: String) -> String {
-    if let reason = terminationReason(rawCrash) {
-      return "Terminated by iOS (\(reason))"
-    }
-    return extractCrashMessage(from: appleFormatReport)
   }
 
   /// Get exception code information for the crash message. This is useful for grouping
@@ -427,34 +314,5 @@ public class AwsKSCrashInstrumentation: CrashProtocol {
     // Confirms that original context was recovered, since this may not be obvious
     mutatedAttributes[AwsCrashSemConv.recoveredContext] = AttributeValue.bool(true)
     return mutatedAttributes
-  }
-}
-
-/// TC PATCH: pairs KSCrash's Started and Ended notifications for each hang, keyed by the hang's start
-/// timestamp. Called from the watchdog thread and the main thread.
-///
-/// A hang only starts once the previous one's notifications have all been delivered (the watchdog thread
-/// delivers Started, and a new hang needs both that thread and a fresh main run loop wake), so entries for
-/// earlier hangs are dropped when a later one is seen. That bounds the table to the current hang, including
-/// hangs that only ever get one notification: KSCrash skips Started when a hang ends before its report is
-/// written.
-final class HangNotificationPairs {
-  private let lock = NSLock()
-  private var seen: [UInt64: HangChangeType] = [:]
-
-  /// True when this is the second of the Started/Ended pair for the hang that started at `startTimestamp`.
-  func isSecond(_ change: HangChangeType, startTimestamp: UInt64) -> Bool {
-    guard change == .started || change == .ended else {
-      return false
-    }
-    lock.lock()
-    defer { lock.unlock() }
-    seen = seen.filter { $0.key >= startTimestamp }
-    if let first = seen[startTimestamp], first != change {
-      seen[startTimestamp] = nil
-      return true
-    }
-    seen[startTimestamp] = change
-    return false
   }
 }

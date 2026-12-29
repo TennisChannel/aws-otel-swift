@@ -61,190 +61,26 @@ final class AwsKSCrashInstrumentationTests: XCTestCase {
   }
 
   // TC PATCH
-  private func terminationReport(reason: String, userPerceptible: Any, state: String = "background",
-                                 taskRole: String? = "NONUI_APPLICATION") -> [String: Any] {
-    var appStats: [String: Any] = ["app_transition_state": state, "user_perceptible": userPerceptible]
-    appStats["task_role"] = taskRole
-    return [
-      "report": ["monitor_id": "Termination"],
-      "system": ["application_stats": appStats],
-      "crash": ["error": ["type": "termination", "termination_reason": reason]]
-    ]
+  func testRunsOnlyMonitorsThatDetectACrash() {
+    let monitors = AwsKSCrashInstrumentation.monitors
+    XCTAssertTrue(monitors.isSuperset(of: [.machException, .signal, .cppException, .nsException, .userReported]))
+    XCTAssertTrue(monitors.isSuperset(of: .required))
+    XCTAssertFalse(monitors.contains(.watchdog))
+    XCTAssertFalse(monitors.contains(.termination))
   }
 
-  func testSkipsEveryUnexplainedTermination() {
-    let shapes: [(Any, String, String?)] = [
-      (false, "background", "NONUI_APPLICATION"),
-      (NSNumber(value: 0), "background", nil),
-      (true, "active", "FOREGROUND_APPLICATION"), // app-switcher swipe
-      (true, "deactivating", "FOREGROUND_APPLICATION"),
-      (true, "startup", "FOREGROUND_APPLICATION"),
-      (true, "launching", "BACKGROUND_APPLICATION"),
-      (true, "active", nil)
-    ]
-    for (perceptible, state, role) in shapes {
-      XCTAssertTrue(AwsKSCrashInstrumentation.isUnexplainedTermination(
-        terminationReport(reason: "unexplained", userPerceptible: perceptible, state: state, taskRole: role)), "\(state) \(String(describing: role))")
-    }
-    XCTAssertTrue(AwsKSCrashInstrumentation.isUnexplainedTermination(
-      ["crash": ["error": ["type": "termination", "termination_reason": "unexplained"]]]))
-  }
-
-  func testKeepsResourceTerminations() {
-    for reason in ["memory_limit", "memory_pressure", "thermal", "cpu"] {
-      for perceptible in [true, false] {
-        let report = terminationReport(reason: reason, userPerceptible: perceptible, state: perceptible ? "active" : "background")
-        XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(report), reason)
-        XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(report), reason)
-      }
+  func testSkipsStoredReportsFromInferringMonitors() {
+    for monitorID in ["Watchdog", "Termination"] {
+      XCTAssertTrue(AwsKSCrashInstrumentation.isInferredCrash(["report": ["monitor_id": monitorID]]), monitorID)
     }
   }
 
-  func testUnexplainedNeedsATerminationReport() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination([:]))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(
-      ["crash": ["error": ["type": "signal", "termination_reason": "unexplained"]]]))
-  }
-
-  func testNamesTheTerminationReasonInTheMessage() {
-    let apple = "Exception Type:  0 (SIGKILL)\nException Codes: 0x00000000 at 0x0000000000000000\n"
-    XCTAssertEqual(AwsKSCrashInstrumentation.crashMessage(
-      rawCrash: terminationReport(reason: "memory_limit", userPerceptible: true), appleFormatReport: apple),
-    "Terminated by iOS (memory_limit)")
-    XCTAssertEqual(AwsKSCrashInstrumentation.crashMessage(rawCrash: [:], appleFormatReport: apple),
-                   "0 (SIGKILL) detected at unknown location")
-  }
-
-  func testSkipsLowBatteryTerminationWhetherOrNotPerceptible() {
-    for perceptible in [true, false] {
-      XCTAssertTrue(AwsKSCrashInstrumentation.isLowBatteryTermination(
-        terminationReport(reason: "low_battery", userPerceptible: perceptible, state: perceptible ? "active" : "background")))
+  func testKeepsReportsFromCrashDetectors() {
+    for monitorID in ["MachException", "Signal", "CPPException", "NSException", "UserReported"] {
+      XCTAssertFalse(AwsKSCrashInstrumentation.isInferredCrash(["report": ["monitor_id": monitorID]]), monitorID)
     }
-    XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination(
-      terminationReport(reason: "unexplained", userPerceptible: true)))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isLowBatteryTermination([:]))
-  }
-
-  // TC PATCH
-  private func thread(_ index: Int, _ images: [String]) -> [String: Any] {
-    ["index": index, "backtrace": ["contents": images.map { ["object_name": $0] }]]
-  }
-
-  private func watchdogReport(monitorId: String = "Watchdog", threads: [[String: Any]]) -> [String: Any] {
-    [
-      "report": ["monitor_id": monitorId, "run_id": "run-0"],
-      "crash": ["error": ["type": "mach", "signal": ["signal": 9]], "threads": threads]
-    ]
-  }
-
-  // Main-thread stacks from Tennis Channel prod reports (build 1704210040), by image.
-  private let prewarmInLoad = ["libsystem_kernel.dylib", "TennisChannelMobile", "TennisChannelMobile", "CoreFoundation",
-                               "TennisChannelMobile", "libobjc.A.dylib", "dyld"]
-  private let prewarmInStaticInit = ["TennisChannelMobile", "TennisChannelMobile", "TennisChannelMobile", "dyld"]
-  private let hangOnLive = ["Foundation", "Foundation", "WebKit", "UIKitCore", "CoreFoundation", "GraphicsServices",
-                            "UIKitCore", "TennisChannelMobile", "dyld"]
-
-  func testSkipsWatchdogReportsFromBeforeMain() {
-    for stack in [prewarmInLoad, prewarmInStaticInit] {
-      XCTAssertTrue(AwsKSCrashInstrumentation.isPreMainHangReport(
-        watchdogReport(threads: [thread(0, stack), thread(1, ["libsystem_pthread.dylib"])])))
-    }
-    // The zeroed triggering thread KSCrash sometimes lists as a second thread 0.
-    XCTAssertTrue(AwsKSCrashInstrumentation.isPreMainHangReport(
-      watchdogReport(threads: [thread(0, prewarmInStaticInit), thread(0, ["libsystem_kernel.dylib"])])))
-  }
-
-  func testKeepsWatchdogReportsAfterMain() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [thread(0, hangOnLive)])))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
-      watchdogReport(threads: [thread(0, hangOnLive), thread(0, ["libsystem_kernel.dylib"])])))
-  }
-
-  func testKeepsPreMainCrashesFromOtherMonitors() {
-    for monitorId in ["Signal", "MachException", "NSException", "CPPException", "Termination"] {
-      XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
-        watchdogReport(monitorId: monitorId, threads: [thread(0, prewarmInLoad)])), monitorId)
-    }
-  }
-
-  func testKeepsWatchdogReportsWithoutAMainThreadStack() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [])))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(watchdogReport(threads: [thread(0, [])])))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(
-      watchdogReport(threads: [thread(1, prewarmInStaticInit)])))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isPreMainHangReport(["report": ["monitor_id": "Watchdog"]]))
-  }
-
-  func testKeepsCrashesAndIncompleteReports() {
-    let signalCrash: [String: Any] = [
-      "system": ["application_stats": ["user_perceptible": true]],
-      "crash": ["error": ["type": "signal", "signal": ["signal": 6, "name": "SIGABRT"]]]
-    ]
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(signalCrash))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination(
-      ["crash": ["error": ["termination_reason": "unexplained"]]]))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isUnexplainedTermination([:]))
-  }
-
-  // TC PATCH
-  private func hangReport(monitorId: String = "Watchdog", runID: String = "run-1", hang: [String: Any]? = nil) -> [String: Any] {
-    var error: [String: Any] = ["type": "signal", "signal": ["signal": 9], "mach": ["exception": 10]]
-    error["hang"] = hang
-    return [
-      "report": ["monitor_id": monitorId, "run_id": runID],
-      "crash": ["error": error]
-    ]
-  }
-
-  func testOrphanedHangReportIsThisRunsUnfinalizedWatchdogReport() {
-    XCTAssertTrue(AwsKSCrashInstrumentation.isOrphanedHangReport(hangReport(), currentRunID: "run-1"))
-  }
-
-  func testKeepsHangReportsFromEarlierRuns() {
-    XCTAssertFalse(AwsKSCrashInstrumentation.isOrphanedHangReport(hangReport(runID: "run-0"), currentRunID: "run-1"))
-  }
-
-  func testKeepsFinalizedHangReports() {
-    let finalized = hangReport(hang: ["hang_start_nanos": 1, "recovered": true])
-    XCTAssertFalse(AwsKSCrashInstrumentation.isOrphanedHangReport(finalized, currentRunID: "run-1"))
-  }
-
-  func testKeepsOtherMonitorsReports() {
-    for monitorId in ["Signal", "MachException", "NSException", "Termination"] {
-      XCTAssertFalse(AwsKSCrashInstrumentation.isOrphanedHangReport(hangReport(monitorId: monitorId), currentRunID: "run-1"), monitorId)
-    }
-    XCTAssertFalse(AwsKSCrashInstrumentation.isOrphanedHangReport([:], currentRunID: "run-1"))
-    XCTAssertFalse(AwsKSCrashInstrumentation.isOrphanedHangReport(["report": ["monitor_id": "Watchdog", "run_id": "run-1"]],
-                                                                  currentRunID: "run-1"))
-  }
-
-  func testHangPairCompletesOnSecondNotificationInEitherOrder() {
-    let pairs = HangNotificationPairs()
-    XCTAssertFalse(pairs.isSecond(.started, startTimestamp: 100))
-    XCTAssertFalse(pairs.isSecond(.updated, startTimestamp: 100))
-    XCTAssertTrue(pairs.isSecond(.ended, startTimestamp: 100))
-
-    XCTAssertFalse(pairs.isSecond(.ended, startTimestamp: 200))
-    XCTAssertTrue(pairs.isSecond(.started, startTimestamp: 200))
-  }
-
-  func testHangPairIgnoresRepeatsAndOtherHangs() {
-    let pairs = HangNotificationPairs()
-    XCTAssertFalse(pairs.isSecond(.started, startTimestamp: 100))
-    XCTAssertFalse(pairs.isSecond(.started, startTimestamp: 100))
-    XCTAssertFalse(pairs.isSecond(.ended, startTimestamp: 101))
-    XCTAssertFalse(pairs.isSecond(.updated, startTimestamp: 100))
-  }
-
-  func testHangPairDropsEarlierHangs() {
-    let pairs = HangNotificationPairs()
-    // A fatal-looking hang that never ended, then a hang that ended before its report was written.
-    XCTAssertFalse(pairs.isSecond(.started, startTimestamp: 100))
-    XCTAssertFalse(pairs.isSecond(.ended, startTimestamp: 200))
-    XCTAssertFalse(pairs.isSecond(.started, startTimestamp: 300))
-    // A late Ended for the first hang no longer pairs with anything.
-    XCTAssertFalse(pairs.isSecond(.ended, startTimestamp: 100))
-    XCTAssertTrue(pairs.isSecond(.ended, startTimestamp: 300))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isInferredCrash([:]))
+    XCTAssertFalse(AwsKSCrashInstrumentation.isInferredCrash(["report": [:] as [String: Any]]))
   }
 
   func testExtractCrashMessageWithExceptionType() {
